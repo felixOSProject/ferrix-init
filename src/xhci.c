@@ -227,14 +227,25 @@ typedef struct { uint32_t d0, d1, d2, d3; } trb_t;
  * tell apart at run time: slot 0 in dword3 means the draft layout, CC 1
  * in dword3 means the 1.0 layout.  _evt_cc_in_d2 is resolved by the
  * bootstrap No-Op in init_controller() and everything below follows it. */
-static bool _evt_cc_in_d2;
+static bool _evt_cc_in_d2 = true;
 
 #define TRB_GET_CC(d2, d3)   (_evt_cc_in_d2 ? (((d2) >> 24) & 0xff) \
                                             : (((d3) >> 24) & 0xff))
 #define TRB_GET_SLOT(d3)     (_evt_cc_in_d2 ? (((d3) >> 24) & 0xff) \
                                             : (((d3) >> 16) & 0xff))
 #define TRB_GET_EP(d3)       (((d3) >> 16) & 0x1f)   /* Transfer Event    */
-#define TRB_GET_PORT(d2)     (((d2) >> 24) & 0xff)   /* Port Status Change */
+/* Port Status Change Event carries the port id in dword0 bits 31:24.
+ * Confirmed against OpenBSD xhcireg.h (XHCI_TRB_PORTID reads trb_paddr,
+ * which is dword0|dword1, shifted by 24), Linux (TRB_TO_PORT_ID on
+ * field[0]) and QEMU (ev_trb.parameter = event->ptr, and the event is
+ * built as {ER_PORT_STATUS_CHANGE, CC_SUCCESS, portnr << 24}).
+ *
+ * This used to read dword2, which is reserved and always 0 for this
+ * event, so ack_port_event() saw port 0 and returned without clearing
+ * the port change bits.  The controller then re-raised the same event
+ * until the event ring filled up and every completion stalled -- which
+ * is what the hardware log showed. */
+#define TRB_GET_PORT(d0)     (((d0) >> 24) & 0xff)
 
 #define RING_TRBS   256
 
@@ -451,6 +462,9 @@ static void dump_xhci_state(const char *why)
         put(" type="); put_dec(TRB_GET_TYPE(t.d3));
         put(" cc="); put_dec(TRB_GET_CC(t.d2, t.d3));
         put(" slot="); put_dec(TRB_GET_SLOT(t.d3));
+        if (TRB_GET_TYPE(t.d3) == TRB_TYPE_PORT_CHANGE) {
+            put(" port="); put_dec(TRB_GET_PORT(t.d0));
+        }
         put("\n");
     }
 }
@@ -812,6 +826,16 @@ static bool program_crcr(uint64_t pa)
     return false;
 }
 
+/* DCBAA and CONFIG.  OpenBSD's xhci_config() writes CONFIG first and
+ * preserves the reserved upper bits, keeping only MaxSlotsEn in 7:0. */
+static void program_ctx(seL4_Word dcbaa_pa)
+{
+    uint32_t cfg = rd32(_op_base + OP_CONFIG) & ~0xffu;
+    wr32(_op_base + OP_CONFIG, cfg | (_max_slots & 0xffu));
+    wr64(_op_base + OP_DCBAAP, dcbaa_pa);
+    mfence();
+}
+
 /* Install the DCBAA, the command ring and MaxSlotsEn, start the
  * controller, and prove it works by round-tripping a No-Op.  A CRCR
  * readback proves nothing on this hardware, so the No-Op is the test. */
@@ -823,21 +847,16 @@ static bool program_and_start(seL4_Word dcbaa_pa)
     if (!stop_hc()) return false;
     stop_command_ring();
 
-    /* Order matters: DCBAA, then the ring pointer, then CONFIG, all while
-     * the controller is stopped.  MaxSlotsEn must be non-zero before the
-     * controller starts or every Enable Slot reports no slots available. */
-    wr64(_op_base + OP_DCBAAP, dcbaa_pa);
-    wr32(_op_base + OP_CONFIG, _max_slots);
-    mfence();
+    /* MaxSlotsEn must be non-zero before the controller starts or every
+     * Enable Slot reports no slots available. */
+    program_ctx(dcbaa_pa);
 
     if (!program_crcr((uint64_t)_cmd_ring_pa)) {
         /* Firmware can leave the controller wedged; a full reset is the
          * only documented way back to a writable CRCR. */
         put("xhci: crcr unusable, resetting controller and retrying\n");
         if (!hc_reset()) return false;
-        wr64(_op_base + OP_DCBAAP, dcbaa_pa);
-        wr32(_op_base + OP_CONFIG, _max_slots);
-        mfence();
+        program_ctx(dcbaa_pa);
         if (!program_crcr((uint64_t)_cmd_ring_pa)) {
             put("xhci: ===== CRCR is not programmable on this controller =====\n");
             hc_state("crcr dead");
@@ -868,8 +887,12 @@ static bool program_and_start(seL4_Word dcbaa_pa)
      * id, so this is unambiguous. */
     uint32_t cc_d3 = (uint32_t)((ev.d3 >> 24) & 0xff);
     uint32_t cc_d2 = (uint32_t)((ev.d2 >> 24) & 0xff);
-    if (cc_d3 == 1)      _evt_cc_in_d2 = false;
-    else if (cc_d2 == 1) _evt_cc_in_d2 = true;
+    /* The spec layout (Completion Code in dword2[31:24], Slot ID in
+     * dword3[31:24]) is what Linux, OpenBSD and QEMU all use, so it wins
+     * whenever both dwords happen to read as 1.  The dword3 reading is
+     * only a fallback for the early draft. */
+    if (cc_d2 == 1)      _evt_cc_in_d2 = true;
+    else if (cc_d3 == 1) _evt_cc_in_d2 = false;
 
     put("xhci: noop cc d3="); put_dec(cc_d3);
     put(" d2="); put_dec(cc_d2);
@@ -1007,10 +1030,10 @@ static uint32_t port_ack_changes(uint8_t port, uint32_t s)
     return v;
 }
 
-/* dword2 bits 31:24 of a Port Status Change Event carry the port id. */
+/* Port Status Change Event: port id is dword0 bits 31:24. */
 static void ack_port_event(const trb_t *ev)
 {
-    uint8_t port = (uint8_t)TRB_GET_PORT(ev->d2);
+    uint8_t port = (uint8_t)TRB_GET_PORT(ev->d0);
     if (port == 0 || port > _max_ports) return;
     uint32_t st = rd32(_op_base + PORTSC(port));
     if ((st & PORTSC_CHG) == 0) return;
