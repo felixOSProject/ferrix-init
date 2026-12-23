@@ -775,16 +775,22 @@ static int ctrl_xfer(uint8_t bmRequestType, uint8_t bRequest,
                       | ((uint32_t)(wLength & 0xff) << 16)
                       | ((uint32_t)(wLength >> 8) << 24);
 
-    /* Setup Stage: IDT=1, TRT encodes the direction of the data stage. */
+    /* Setup Stage: IDT=1, TRT encodes the direction of the data stage.
+     * Like OpenBSD, write the Setup TRB with the inverted cycle bit and
+     * flip it only after Data and Status TRBs are in place, so the HC
+     * can never start a partially built TD. */
     uint32_t toggle;
     trb_t *t_setup = ring_produce(&_ep0, &toggle);
-    uint32_t sf = XHCI_TRB_TYPE_SETUP | XHCI_TRB_IDT | toggle;
+    uint32_t setup_toggle = toggle;
+    uint32_t sf = XHCI_TRB_TYPE_SETUP | XHCI_TRB_IDT | (setup_toggle ^ 1u);
     if (wLength != 0)
         sf |= dir_in ? XHCI_TRB_TRT_IN : XHCI_TRB_TRT_OUT;
     t_setup->d0 = setup_lo;
     t_setup->d1 = setup_hi;
     t_setup->d2 = 8;
     t_setup->d3 = sf;
+    uint64_t setup_pa = (uint64_t)_ep0.pa +
+                        (uint64_t)(t_setup - _ep0.trbs) * sizeof(trb_t);
 
     /* Data Stage: ISP on reads, DIR_IN on reads. */
     uint64_t data_pa = 0;
@@ -812,6 +818,8 @@ static int ctrl_xfer(uint8_t bmRequestType, uint8_t bRequest,
                          (uint64_t)(t_status - _ep0.trbs) * sizeof(trb_t);
 
     mfence();
+    t_setup->d3 ^= XHCI_TRB_CYCLE;   /* now the whole TD is visible */
+    mfence();
     doorbell(_slot, 1);
 
     uint64_t deadline = usb_deadline(1000000);
@@ -830,17 +838,30 @@ static int ctrl_xfer(uint8_t bmRequestType, uint8_t bRequest,
         uint64_t ev_trb = ((uint64_t)ev.d1 << 32) | (ev.d0 & ~0xFULL);
         uint8_t cc = (uint8_t)XHCI_TRB_GET_CODE(ev.d2);
 
-        /* Short packet on the data TRB (ISP): the status stage event
-         * follows, ignore this one like OpenBSD does for non-last TRBs. */
-        if (data_pa != 0 && ev_trb == (data_pa & ~0xFULL) &&
-            cc == XHCI_CODE_SHORT_XFER)
-            continue;
-
-        if (cc == XHCI_CODE_SUCCESS || cc == XHCI_CODE_SHORT_XFER)
-            return 0;
-
-        put("xhci: ctrl xfer failed cc="); put_dec(cc); put("\n");
-        return -1;
+        /* Complete only on the Status TRB (the last TRB of the TD with
+         * IOC).  A Short Packet on the Data TRB (ISP) is just an early
+         * notification; any other event for our endpoint is either a
+         * Data/Setup completion or a stale event from an older transfer,
+         * and must not be mistaken for this transfer's completion. */
+        if (ev_trb == status_pa) {
+            if (cc == XHCI_CODE_SUCCESS || cc == XHCI_CODE_SHORT_XFER)
+                return 0;
+            put("xhci: ctrl xfer failed cc="); put_dec(cc); put("\n");
+            return -1;
+        }
+        if (data_pa != 0 && ev_trb == data_pa) {
+            if (cc == XHCI_CODE_SUCCESS || cc == XHCI_CODE_SHORT_XFER)
+                continue;
+            put("xhci: ctrl data failed cc="); put_dec(cc); put("\n");
+            return -1;
+        }
+        if (ev_trb == setup_pa) {
+            if (cc == XHCI_CODE_SUCCESS || cc == XHCI_CODE_SHORT_XFER)
+                continue;
+            put("xhci: ctrl setup failed cc="); put_dec(cc); put("\n");
+            return -1;
+        }
+        /* Stale event for an older TRB: drop it and keep waiting. */
     }
     put("xhci: ctrl xfer timeout\n");
     return -1;
@@ -949,7 +970,7 @@ static void disconnect_kbd(void)
     if (_slot != 0) {
         int cc = cmd_disable_slot(_slot);
         put("xhci: disable slot "); put_dec(_slot);
-        put(" cc="); put_dec((uint32_t)cc); put("\n");
+        put(" ok="); put_dec((uint32_t)(cc == 0)); put("\n");
     }
     _slot = 0;
     _kbd_port = 0;
@@ -1429,6 +1450,7 @@ static int find_boot_keyboard(const uint8_t *cfg, uint16_t total,
 static int enumerate_port(seL4_BootInfo *bi, uint8_t port)
 {
     trb_t ev;
+    int ret = -1;
     _in_enum = true;
     _usb_up = false;
     _kbd_armed = false;
@@ -1543,7 +1565,13 @@ static int enumerate_port(seL4_BootInfo *bi, uint8_t port)
     }
     uint16_t total = (uint16_t)(_data_buf[2] | (_data_buf[3] << 8));
     if (total < 9 || total > 4096) {
-        put("xhci: bad cfg length\n");
+        put("xhci: bad cfg length total="); put_hex(total);
+        put(" hdr=");
+        for (int i = 0; i < 9; i++) {
+            put_hex(_data_buf[i]);
+            if (i != 8) put(":");
+        }
+        put("\n");
         goto fail;
     }
     memset(_data_buf, 0, PAGE_SIZE);
@@ -1566,6 +1594,7 @@ static int enumerate_port(seL4_BootInfo *bi, uint8_t port)
     }
     if (iface < 0) {
         put("xhci: no HID boot keyboard\n");
+        ret = -2;       /* enumerated fine, just not a boot keyboard */
         goto fail;
     }
     put("xhci: kbd iface="); put_dec((uint32_t)iface);
@@ -1639,11 +1668,11 @@ fail:
     if (_slot != 0) {
         int dcc = cmd_disable_slot(_slot);
         put("xhci: disable slot "); put_dec(_slot);
-        put(" cc="); put_dec((uint32_t)dcc); put("\n");
+        put(" ok="); put_dec((uint32_t)(dcc == 0)); put("\n");
     }
     _slot = 0;
     _in_enum = false;
-    return -1;
+    return ret;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1689,7 +1718,13 @@ static void hotplug_scan(void)
                 put_dec(p); put("\n");
                 return;
             }
-            _port_next_try[p] = us_deadline(1000000);
+            if (r == -2) {
+                put("xhci: port "); put_dec(p);
+                put(" is not a boot keyboard, waiting for replug\n");
+                _port_fails[p] = HOTPLUG_MAX_FAILS;
+            } else {
+                _port_next_try[p] = us_deadline(1000000);
+            }
         }
     }
 }
@@ -1852,11 +1887,14 @@ static int init_controller(seL4_BootInfo *bi, const pci_dev_t *dev,
     ports_power_on();
 
     /* Boot scan: 3 short rounds, USB2/unknown-speed ports before
-     * SuperSpeed companion ports, max 2 attempts per port. */
+     * SuperSpeed companion ports, max 2 attempts per port.  Each port
+     * attempt gets its own 2.5 s budget so a slow non-keyboard device
+     * cannot eat the whole global deadline before later ports are seen. */
     uint8_t scan_tries[256];
     memset(scan_tries, 0, sizeof scan_tries);
+    uint64_t boot_dl = _usb_deadline;
     for (int round = 0; round < 3; round++) {
-        if (rdtsc() >= _usb_deadline) {
+        if (rdtsc() >= boot_dl) {
             put("xhci: init deadline reached, starting without keyboard\n");
             goto scan_done;
         }
@@ -1876,7 +1914,7 @@ static int init_controller(seL4_BootInfo *bi, const pci_dev_t *dev,
 
         for (int phase = 0; phase < 2; phase++) {
             for (uint8_t p = 1; p <= _max_ports; p++) {
-                if (rdtsc() >= _usb_deadline) {
+                if (rdtsc() >= boot_dl) {
                     put("xhci: init deadline reached, starting without keyboard\n");
                     goto scan_done;
                 }
@@ -1896,12 +1934,21 @@ static int init_controller(seL4_BootInfo *bi, const pci_dev_t *dev,
 
                 put("xhci: probing port "); put_dec(p);
                 put(" (round "); put_dec((uint32_t)round); put(")\n");
-                if (enumerate_port(bi, p) == 0) {
+                _usb_deadline = us_deadline(2500000);
+                int r = enumerate_port(bi, p);
+                _usb_deadline = boot_dl;
+                if (r == 0) {
                     _port_fails[p] = 0;
                     _port_next_try[p] = 0;
                     _port_ccs[p] = true;
                     snapshot_ports();
                     return 0;
+                }
+                if (r == -2) {
+                    /* Real device, just not a boot keyboard: don't waste
+                     * retry rounds on it; hotplug will retry on replug. */
+                    scan_tries[p] = 2;
+                    _port_fails[p] = HOTPLUG_MAX_FAILS;
                 }
                 put("xhci: port "); put_dec(p);
                 put(" has no boot keyboard, trying next\n");
@@ -1920,7 +1967,9 @@ int ferrix_usb_init(seL4_BootInfo *bi, seL4_CPtr irq_ctrl, seL4_CPtr notif,
     xhci_read_tsc(bi);
     _bi = bi;
     put("xhci: built " __DATE__ " " __TIME__ "\n");
-    _usb_deadline = us_deadline(5000000);
+    put("xhci: tsc_hz="); put_dec(_tsc_hz ? (_tsc_hz / 1000000ULL) : 0);
+    put(" MHz\n");
+    _usb_deadline = us_deadline(10000000);
     if (!pci_init(bi)) { put("xhci: pci_init failed\n"); return -1; }
 
     pci_dev_t dev;
