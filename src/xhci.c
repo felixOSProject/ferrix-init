@@ -776,54 +776,54 @@ static bool hc_reset(void)
     return true;
 }
 
-/* Program CRCR and prove the write actually stuck.
+/* Program CRCR.
  *
- * The B560 box read CRCR back as 0x0 after every write while DCBAAP and
- * CONFIG accepted theirs, so "did the write land" is the whole question.
- * Rather than guess, try the write forms a controller might plausibly
- * insist on and print what each one produced: a single 64-bit store with
- * RCS set, a split pair of 32-bit stores, and a final 64-bit store again.
- * If none stick, the caller resets the controller and retries once. */
+ * Returns true when the readback matched, but the caller must NOT treat
+ * false as failure.  On the B560 box CRCR reads back as 0 after every
+ * write -- 64-bit store, pair of 32-bit stores, with and without a full
+ * HCRST -- while DCBAAP and CONFIG in the same register block read back
+ * correctly.  Either the write lands and the readback is masked, or the
+ * write is dropped; the readback cannot tell the two apart.  The No-Op is
+ * the only test that answers it, so program_and_start() starts the
+ * controller and runs one regardless of what this returned.
+ *
+ * Because the readback cannot tell us whether the ring is already running
+ * (CRR, bit 3), and the spec says CRCR writes are ignored while it is,
+ * always issue Command Stop first. */
 static bool program_crcr(uint64_t pa)
 {
-    struct { const char *what; uint64_t val; bool split; } tries[3] = {
-        { "64-bit ptr|rcs", (pa & ~0x3fULL) | 1u, false },
-        { "2x32-bit ptr  ", (pa & ~0x3fULL),      true  },
-        { "64-bit ptr|rcs", (pa & ~0x3fULL) | 1u, false },
-    };
+    uint64_t want = (pa & ~0x3fULL) | 1u;   /* RCS = 1 */
+    uint64_t rb;
 
-    for (int i = 0; i < 3; i++) {
-        /* A controller in the error state ignores every CRCR write until
-         * it is reset; clear the latch before each attempt so a stale HSE
-         * does not mask a write that would otherwise work. */
-        uint32_t st = rd32(_op_base + USBSTS);
-        if (st & USBSTS_HSE) {
-            wr32(_op_base + USBSTS, USBSTS_HSE);   /* RW1C */
-            mfence();
-            put("xhci: cleared HSE before crcr write\n");
-        }
+    wr64(_op_base + OP_CRCR, (rd64(_op_base + OP_CRCR) & ~0x3fULL) | 0x2u);
+    mfence();
+    udelay(2000);
 
-        if (tries[i].split) {
-            *(volatile uint32_t *)(_mmio + OP_CRCR)     =
-                (uint32_t)(tries[i].val & 0xffffffffu);
-            *(volatile uint32_t *)(_mmio + OP_CRCR + 4) =
-                (uint32_t)(tries[i].val >> 32);
-        } else {
-            wr64(_op_base + OP_CRCR, tries[i].val);
-        }
-        mfence();
-        udelay(1000);
+    wr64(_op_base + OP_CRCR, want);
+    mfence();
+    udelay(1000);
 
-        uint64_t rb = rd64(_op_base + OP_CRCR);
-        bool stuck = (rb & ~0x3fULL) == (tries[i].val & ~0x3fULL);
+    rb = rd64(_op_base + OP_CRCR);
+    put("xhci: crcr 64-bit want="); put_hex(want);
+    put(" got="); put_hex(rb);
+    put((rb & ~0x3fULL) == (want & ~0x3fULL) ? " STUCK\n" : " zero\n");
+    if ((rb & ~0x3fULL) == (want & ~0x3fULL)) return true;
 
-        put("xhci: crcr try "); put(tries[i].what);
-        put(" want="); put_hex(tries[i].val);
-        put(" got="); put_hex(rb);
-        put(stuck ? " STUCK\n" : " dropped\n");
-        if (stuck) return true;
-    }
-    return false;
+    /* Second form: two 32-bit stores.  The earlier version of this wrote
+     * to _mmio + OP_CRCR and forgot _op_base, so it poked the capability
+     * area instead of CRCR and could never have worked. */
+    *(volatile uint32_t *)(_mmio + _op_base + OP_CRCR)     =
+        (uint32_t)(want & 0xffffffffu);
+    *(volatile uint32_t *)(_mmio + _op_base + OP_CRCR + 4) =
+        (uint32_t)(want >> 32);
+    mfence();
+    udelay(1000);
+
+    rb = rd64(_op_base + OP_CRCR);
+    put("xhci: crcr 2x32  want="); put_hex(want);
+    put(" got="); put_hex(rb);
+    put((rb & ~0x3fULL) == (want & ~0x3fULL) ? " STUCK\n" : " zero\n");
+    return (rb & ~0x3fULL) == (want & ~0x3fULL);
 }
 
 /* DCBAA and CONFIG.  OpenBSD's xhci_config() writes CONFIG first and
@@ -836,36 +836,37 @@ static void program_ctx(seL4_Word dcbaa_pa)
     mfence();
 }
 
-/* Install the DCBAA, the command ring and MaxSlotsEn, start the
- * controller, and prove it works by round-tripping a No-Op.  A CRCR
- * readback proves nothing on this hardware, so the No-Op is the test. */
-static bool program_and_start(seL4_Word dcbaa_pa)
+/* Interrupter 0: event ring segment table and dequeue pointer.
+ * HCRST clears all of these, so this has to run again after every reset
+ * and not just once in controller_init(). */
+static void program_runtime(void)
 {
-    dump_op_map();
-    hc_state("before");
+    wr32(_rt_base + ERSTSZ, 1);
+    wr64(_rt_base + ERSTBA, _erst_pa);
+    wr64(_rt_base + ERDP, (uint64_t)_evt_ring_pa | ERDP_EHB);
+    wr32(_rt_base + IMOD, 0);
+    /* IE stays off until msi_setup() has installed a handler. */
+    wr32(_rt_base + IMAN, IMAN_IP);
+    mfence();
+}
 
-    if (!stop_hc()) return false;
-    stop_command_ring();
+/* Put the software ring bookkeeping back to what the hardware expects
+ * after a reset: cycle bit 1, link TRB at the tail. */
+static void cmd_ring_reset_sw(void)
+{
+    memset(_cmd_ring, 0, PAGE_SIZE);
+    _cmd_enq = 0;
+    _cmd_cycle = 1;
 
-    /* MaxSlotsEn must be non-zero before the controller starts or every
-     * Enable Slot reports no slots available. */
-    program_ctx(dcbaa_pa);
+    trb_t *link = &_cmd_ring[RING_TRBS - 1];
+    link->d0 = (uint32_t)(_cmd_ring_pa & 0xffffffffu);
+    link->d1 = (uint32_t)(_cmd_ring_pa >> 32);
+    link->d2 = 0;
+    link->d3 = TRB_MAKE(TRB_TYPE_LINK) | (1u << 1) | 1u;
+}
 
-    if (!program_crcr((uint64_t)_cmd_ring_pa)) {
-        /* Firmware can leave the controller wedged; a full reset is the
-         * only documented way back to a writable CRCR. */
-        put("xhci: crcr unusable, resetting controller and retrying\n");
-        if (!hc_reset()) return false;
-        program_ctx(dcbaa_pa);
-        if (!program_crcr((uint64_t)_cmd_ring_pa)) {
-            put("xhci: ===== CRCR is not programmable on this controller =====\n");
-            hc_state("crcr dead");
-            return false;
-        }
-    }
-
-    hc_state("programmed");
-
+static bool start_hc(void)
+{
     wr32(_op_base + USBCMD, USBCMD_RS | USBCMD_INTE);
     mfence();
     if (wait_bits(_op_base + USBSTS, USBSTS_HCH, false, 100000) != 0) {
@@ -874,31 +875,67 @@ static bool program_and_start(seL4_Word dcbaa_pa)
         return false;
     }
     hc_state("running");
+    return true;
+}
 
-    trb_t ev;
-    if (cmd_wait_event(0, 0, 0, TRB_MAKE(TRB_TYPE_NOOP), &ev) != 0) {
-        put("xhci: noop timed out, command ring unusable\n");
-        return false;
+/* Install the DCBAA, the command ring and MaxSlotsEn, start the
+ * controller, and prove it works by round-tripping a No-Op.  A CRCR
+ * readback proves nothing on this hardware, so the No-Op is the test. */
+static bool program_and_start(seL4_Word dcbaa_pa)
+{
+    dump_op_map();
+    hc_state("before");
+
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (attempt > 0) {
+            put("xhci: retrying after a full controller reset\n");
+            if (!hc_reset()) return false;
+            /* HCRST wipes ERSTSZ/ERSTBA/ERDP along with CRCR, and our
+             * command ring still holds the TRB from the failed run. */
+            cmd_ring_reset_sw();
+            _evt_deq = 0;
+            _evt_cycle = 1;
+        }
+
+        if (!stop_hc()) return false;
+        stop_command_ring();
+
+        /* MaxSlotsEn must be non-zero before the controller starts or
+         * every Enable Slot reports no slots available. */
+        program_runtime();
+        program_ctx(dcbaa_pa);
+
+        /* The readback is reported but not trusted -- see program_crcr. */
+        program_crcr((uint64_t)_cmd_ring_pa);
+        hc_state("programmed");
+
+        if (!start_hc()) return false;
+
+        trb_t ev;
+        if (cmd_wait_event(0, 0, 0, TRB_MAKE(TRB_TYPE_NOOP), &ev) != 0) {
+            put("xhci: noop timed out\n");
+            hc_state("noop timeout");
+            continue;
+        }
+
+        /* Resolve the event layout from this very completion.  The spec
+         * layout has CC in dword2[31:24] and Slot ID in dword3[31:24];
+         * Linux, OpenBSD and QEMU all agree, so it wins whenever both
+         * dwords happen to read as 1. */
+        uint32_t cc_d3 = (uint32_t)((ev.d3 >> 24) & 0xff);
+        uint32_t cc_d2 = (uint32_t)((ev.d2 >> 24) & 0xff);
+        if (cc_d2 == 1)      _evt_cc_in_d2 = true;
+        else if (cc_d3 == 1) _evt_cc_in_d2 = false;
+
+        put("xhci: noop cc d3="); put_dec(cc_d3);
+        put(" d2="); put_dec(cc_d2);
+        put(" -> event layout "); put(_evt_cc_in_d2 ? "spec\n" : "draft\n");
+
+        return (_evt_cc_in_d2 ? cc_d2 : cc_d3) == 1;
     }
 
-    /* Resolve the event layout from this very completion.  A No-Op runs
-     * on slot 0, so CC=1 in dword3 means the 1.0 layout and CC=1 in
-     * dword2 means the 0.95 draft; slot 0 rules out dword3 being a slot
-     * id, so this is unambiguous. */
-    uint32_t cc_d3 = (uint32_t)((ev.d3 >> 24) & 0xff);
-    uint32_t cc_d2 = (uint32_t)((ev.d2 >> 24) & 0xff);
-    /* The spec layout (Completion Code in dword2[31:24], Slot ID in
-     * dword3[31:24]) is what Linux, OpenBSD and QEMU all use, so it wins
-     * whenever both dwords happen to read as 1.  The dword3 reading is
-     * only a fallback for the early draft. */
-    if (cc_d2 == 1)      _evt_cc_in_d2 = true;
-    else if (cc_d3 == 1) _evt_cc_in_d2 = false;
-
-    put("xhci: noop cc d3="); put_dec(cc_d3);
-    put(" d2="); put_dec(cc_d2);
-    put(" -> event layout "); put(_evt_cc_in_d2 ? "0.95\n" : "1.0\n");
-
-    return (_evt_cc_in_d2 ? cc_d2 : cc_d3) == 1;
+    put("xhci: ===== command ring unusable after reset =====\n");
+    return false;
 }
 
 /* Read-only dump of the operational window.
@@ -933,15 +970,7 @@ static int controller_init(seL4_BootInfo *bi)
     /* Command ring */
     _cmd_ring = dma_page(bi, &_cmd_ring_pa);
     if (_cmd_ring == NULL) return -1;
-    _cmd_enq = 0; _cmd_cycle = 1;
-    trb_t *link = &_cmd_ring[RING_TRBS - 1];
-    link->d0 = (uint32_t)(_cmd_ring_pa & 0xffffffffu);
-    link->d1 = (uint32_t)(_cmd_ring_pa >> 32);
-    link->d2 = 0;
-    /* TC=1 (toggle cycle) plus cycle=1 to match _cmd_cycle.  The
-     * controller checks the cycle bit on the Link TRB as well, and a
-     * stale 0 there breaks the ring the first time it wraps. */
-    link->d3 = TRB_MAKE(TRB_TYPE_LINK) | (1u << 1) | 1u;
+    cmd_ring_reset_sw();
 
     /* Event ring + ERST */
     _evt_ring = dma_page(bi, &_evt_ring_pa);
@@ -954,12 +983,7 @@ static int controller_init(seL4_BootInfo *bi)
     *(uint32_t *)(erst + 8) = RING_TRBS;
     *(uint32_t *)(erst + 12) = 0;
 
-    wr32(_rt_base + ERSTSZ, 1);
-    wr64(_rt_base + ERSTBA, _erst_pa);
-    wr64(_rt_base + ERDP, (uint64_t)_evt_ring_pa | ERDP_EHB);
-    wr32(_rt_base + IMOD, 0);
-    /* IE stays off until msi_setup() has installed a handler. */
-    wr32(_rt_base + IMAN, IMAN_IP);
+    program_runtime();
 
     /* Scratchpad buffers.
      *
