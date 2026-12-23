@@ -74,7 +74,21 @@ static volatile uint8_t *_mmio;
 static seL4_Word         _mmio_len;
 static uint32_t          _dma_pages_used;
 static seL4_CPtr         _dma_frames[DMA_MAX_PAGES];
-static bool              _usb_up;
+static bool              _usb_up;          /* a keyboard is armed */
+static bool              _hc_ready;        /* controller works (No-Op passed) */
+static bool              _in_enum;         /* enumerating: do not react to port events */
+static bool              _kbd_armed;       /* interrupt IN transfer is queued */
+static uint8_t           _kbd_port;        /* root port of the active keyboard */
+static seL4_BootInfo    *_bi;              /* saved for runtime re-enumeration */
+
+/* Hotplug bookkeeping, indexed by 1-based root port number. */
+#define HOTPLUG_POLL_US     100000u        /* scan ports at most 10x/s */
+#define HOTPLUG_MAX_FAILS   3u             /* attempts per connect before giving up */
+static bool     _port_ccs[256];
+static uint8_t  _port_fails[256];
+static uint64_t _port_next_try[256];
+static bool     _hotplug_due;
+static uint64_t _next_hotplug;
 
 static inline uint32_t rd32(seL4_Word off) { return *(volatile uint32_t *)(_mmio + off); }
 static inline void wr32(seL4_Word off, uint32_t v) { *(volatile uint32_t *)(_mmio + off) = v; }
@@ -335,6 +349,8 @@ static void doorbell(uint32_t slot, uint32_t target)
 }
 
 static void ack_port_event(const trb_t *ev);   /* forward */
+static void disconnect_kbd(void);              /* forward */
+static void hotplug_poll(void);                /* forward */
 
 static bool event_poll(trb_t *out)
 {
@@ -384,6 +400,10 @@ static void ring_push(ep_ring_t *ep, uint32_t d0, uint32_t d1, uint32_t d2, uint
 
 static void ring_init(ep_ring_t *ep, void *mem, seL4_Word pa, uint8_t dci)
 {
+    /* Zero the whole ring: it is reused across hotplug re-enumerations and
+     * stale TRBs from a previous device must not carry the current cycle
+     * bit. */
+    memset(mem, 0, PAGE_SIZE);
     ep->ring  = (trb_t *)mem;
     ep->pa    = pa;
     ep->enq   = 0;
@@ -480,7 +500,7 @@ static int cmd_wait_event(uint32_t d0, uint32_t d1, uint32_t d2, uint32_t d3,
                           trb_t *out_evt)
 {
     uint64_t cmd_pa = (uint64_t)_cmd_ring_pa + (uint64_t)_cmd_enq * sizeof(trb_t);
-    uint64_t deadline = usb_deadline(2000000);   /* 2 s */
+    uint64_t deadline = usb_deadline(1000000);   /* 1 s */
 
     _cmd_events = 0;
     cmd_enqueue(d0, d1, d2, d3);
@@ -532,7 +552,7 @@ static int cmd_run(uint32_t d0, uint32_t d1, uint32_t d2, uint32_t d3,
  * slot/endpoint is more robust than matching an exact TRB address. */
 static int xfer_wait_ep(uint8_t dci, trb_t *out_evt)
 {
-    uint64_t deadline = usb_deadline(2000000);   /* 2 s */
+    uint64_t deadline = usb_deadline(1000000);   /* 1 s */
 
     while (rdtsc() < deadline) {
         trb_t ev;
@@ -615,6 +635,8 @@ static uint8_t dci_of(uint8_t ep_addr)
 
 static uint8_t  *_data_buf;     static seL4_Word _data_pa;
 static ep_ring_t _ep0;
+static void     *_ep0_mem;      static seL4_Word _ep0_pa;
+static void     *_kbd_mem;      static seL4_Word _kbd_pa;
 
 static int ctrl_xfer(uint8_t bmRequestType, uint8_t bRequest,
                      uint16_t wValue, uint16_t wIndex, uint16_t wLength)
@@ -667,7 +689,7 @@ static int get_descriptor(uint8_t type, uint8_t index, uint16_t len)
     for (int i = 0; i < 3; i++) {
         cc = ctrl_xfer(0x80, 0x06, (uint16_t)((type << 8) | index), 0, len);
         if (cc == 1) break;
-        udelay(10000);
+        udelay(5000);
     }
     return cc;
 }
@@ -1054,14 +1076,38 @@ static uint32_t port_ack_changes(uint8_t port, uint32_t s)
     return v;
 }
 
+/* Track connect/disconnect edges and notice when the active keyboard's
+ * port goes away.  Called with the freshly read PORTSC value. */
+static void port_note_state(uint8_t port, uint32_t st)
+{
+    if (port == 0 || port > _max_ports) return;
+    bool ccs = (st & PORTSC_CCS) != 0;
+    bool was = _port_ccs[port];
+    _port_ccs[port] = ccs;
+
+    if (ccs && !was) {
+        _port_fails[port] = 0;
+        _port_next_try[port] = 0;
+        _hotplug_due = true;
+    } else if (!ccs && was) {
+        _port_fails[port] = 0;
+        _port_next_try[port] = 0;
+        if (_usb_up && port == _kbd_port) disconnect_kbd();
+        _hotplug_due = true;
+    }
+}
+
 /* Port Status Change Event: port id is dword0 bits 31:24. */
 static void ack_port_event(const trb_t *ev)
 {
     uint8_t port = (uint8_t)TRB_GET_PORT(ev->d0);
     if (port == 0 || port > _max_ports) return;
     uint32_t st = rd32(_op_base + PORTSC(port));
-    if ((st & PORTSC_CHG) == 0) return;
-    port_ack_changes(port, st);
+    if (st & PORTSC_CHG) port_ack_changes(port, st);
+    /* During enumeration a reset bounces the port through several states;
+     * the enumerator already knows about them, so do not queue hotplug
+     * work from inside it. */
+    if (!_in_enum) port_note_state(port, st);
 }
 
 static int port_reset(uint8_t port, uint8_t *out_speed)
@@ -1072,12 +1118,14 @@ static int port_reset(uint8_t port, uint8_t *out_speed)
      * device can briefly report PED=1 and then fall back to Polling
      * while it changes speed.  A second reset settles it. */
     for (int attempt = 1; attempt <= 3; attempt++) {
-        if (rdtsc() >= _usb_deadline) return -1;
+        if (_usb_deadline != 0 && rdtsc() >= _usb_deadline) return -1;
         uint32_t s = rd32(_op_base + PORTSC(port));
         put("xhci: port "); put_dec(port);
         put(" reset attempt "); put_dec((uint32_t)attempt);
         put(" portsc="); put_hex(s); put("\n");
-        if ((s & PORTSC_CCS) == 0) { udelay(200000); continue; }
+        /* Nothing plugged in: no point waiting or retrying.  The old
+         * 200 ms sleep here ran for every disconnected port. */
+        if ((s & PORTSC_CCS) == 0) return -1;
 
         /* Linux xhci_hub_control(): clear stale change bits first, then
          * assert PR.  Never write PR back as 1 when acknowledging PRC. */
@@ -1085,7 +1133,7 @@ static int port_reset(uint8_t port, uint8_t *out_speed)
         wr32(_op_base + PORTSC(port), v | PORTSC_PR);
 
         bool pr_done = false;
-        uint64_t pr_deadline = usb_deadline(1000000);   /* 1 s */
+        uint64_t pr_deadline = usb_deadline(300000);   /* 300 ms */
         while (rdtsc() < pr_deadline) {
             s = rd32(_op_base + PORTSC(port));
             if ((s & PORTSC_PRC) != 0 ||
@@ -1104,7 +1152,7 @@ static int port_reset(uint8_t port, uint8_t *out_speed)
 
         /* PRC may latch a little before the controller deasserts PR.
          * Waiting for PED while PR is still 1 always times out. */
-        uint64_t pr0_deadline = usb_deadline(200000);   /* 200 ms */
+        uint64_t pr0_deadline = usb_deadline(100000);   /* 100 ms */
         while ((rd32(_op_base + PORTSC(port)) & PORTSC_PR) != 0 &&
                rdtsc() < pr0_deadline) {
             __asm__ volatile("pause");
@@ -1119,7 +1167,7 @@ static int port_reset(uint8_t port, uint8_t *out_speed)
         /* After PR the port must be connected AND enabled.  USB3
          * additionally needs link state U0.  Log the first few samples
          * so a hardware failure is diagnosable without a COM port. */
-        uint64_t ready_deadline = usb_deadline(1500000);   /* 1.5 s */
+        uint64_t ready_deadline = usb_deadline(500000);   /* 500 ms */
         int disabled_ms = 0;
         int logged = 0;
         bool ready_seen = false;
@@ -1134,7 +1182,7 @@ static int port_reset(uint8_t port, uint8_t *out_speed)
                 break;
             }
 
-            if (attempt == 1 && logged++ < 12) {
+            if (attempt == 1 && logged++ < 6) {
                 put("xhci: port "); put_dec(port);
                 put(" sample="); put_dec((uint32_t)logged);
                 put(" portsc="); put_hex(s);
@@ -1160,7 +1208,7 @@ static int port_reset(uint8_t port, uint8_t *out_speed)
              * full speed.  Returning at the first PED=1 makes Address
              * Device use the wrong speed/MPS and the keyboard goes dark
              * again.  Let the link settle, then re-read. */
-            udelay(100000);   /* 100 ms */
+            udelay(20000);   /* 20 ms: let the link settle */
             s = rd32(_op_base + PORTSC(port));
             uint8_t fs = (uint8_t)PORTSC_SPEED(s);
             bool still = (s & (PORTSC_CCS | PORTSC_PED)) ==
@@ -1348,8 +1396,36 @@ static ep_ring_t _kbd_ep;
 static uint8_t  *_kbd_buf;
 static seL4_Word _kbd_buf_pa;
 static uint16_t  _kbd_mps;
-static bool      _kbd_armed;
 static seL4_CPtr _usb_irq_slot = seL4_CapNull;
+
+/* The active keyboard went away (unplug, port reset, or a failed port
+ * check).  Disable its slot so it can be reused on reconnect, drop the
+ * pending transfer and forget held keys so a re-plug does not generate
+ * phantom key edges. */
+static void disconnect_kbd(void)
+{
+    if (!_usb_up && _slot == 0) return;
+    put("xhci: keyboard disconnected (port "); put_dec(_kbd_port); put(")\n");
+
+    bool saved_busy = _in_enum;
+    _in_enum = true;
+    _usb_up = false;
+    _kbd_armed = false;
+    _kbd_head = _kbd_tail = 0;
+    memset(_prev_keys, 0, sizeof _prev_keys);
+    _prev_mod = 0;
+    if (_slot != 0) {
+        trb_t ev;
+        int cc = cmd_run(0, 0, 0,
+                         TRB_MAKE(TRB_TYPE_DISABLE_SLOT) |
+                         ((uint32_t)_slot << 24), &ev);
+        put("xhci: disable slot "); put_dec(_slot);
+        put(" cc="); put_dec((uint32_t)cc); put("\n");
+    }
+    _slot = 0;
+    _kbd_port = 0;
+    _in_enum = saved_busy;
+}
 
 /* Queue one 8-byte boot report transfer. */
 static void kbd_arm(void)
@@ -1364,23 +1440,40 @@ static void kbd_arm(void)
     _kbd_armed = true;
 }
 
-/* Drain completed transfers; re-arm.  Safe to call any time. */
+/* Drain completed transfers and port change events; re-arm.  Also drives
+ * hotplug: port scans are throttled to HOTPLUG_POLL_US so this stays
+ * cheap on the console poll path (ferrix_usb_trygetchar runs on every
+ * character-availability check). */
 static void usb_pump(void)
 {
-    if (!_usb_up || !_kbd_armed) return;
+    if (!_hc_ready) return;
 
     trb_t ev;
     while (event_poll(&ev)) {
-        if (TRB_GET_TYPE(ev.d3) == TRB_TYPE_TRANSFER_EVT) {
-            uint64_t ev_trb = ((uint64_t)ev.d1 << 32) | (ev.d0 & ~0xFULL);
-            uint64_t first  = (uint64_t)_kbd_ep.pa;
-            (void)first;
-            if (TRB_GET_CC(ev.d2, ev.d3) == 1) {
-                hid_report(_kbd_buf);
-            }
-            (void)ev_trb;
-            kbd_arm();
+        uint8_t type = (uint8_t)TRB_GET_TYPE(ev.d3);
+        if (type == TRB_TYPE_PORT_CHANGE) {
+            ack_port_event(&ev);
+            continue;
         }
+        if (type != TRB_TYPE_TRANSFER_EVT) continue;
+        if (!_usb_up) continue;
+        if (TRB_GET_EP(ev.d3) != _kbd_ep.dci) continue;
+
+        int cc = (int)TRB_GET_CC(ev.d2, ev.d3);
+        if (cc == 1) {
+            hid_report(_kbd_buf);
+        } else if (_kbd_port != 0 &&
+                   (rd32(_op_base + PORTSC(_kbd_port)) &
+                    (PORTSC_CCS | PORTSC_PED)) != (PORTSC_CCS | PORTSC_PED)) {
+            disconnect_kbd();
+            continue;
+        }
+        if (_usb_up) kbd_arm();
+    }
+
+    if (_hotplug_due || rdtsc() >= _next_hotplug) {
+        _next_hotplug = us_deadline(HOTPLUG_POLL_US);
+        hotplug_poll();
     }
 }
 
@@ -1487,14 +1580,19 @@ static int enumerate_port(seL4_BootInfo *bi, uint8_t port)
 {
     trb_t ev;
     int cc;
+    _in_enum = true;
+    _usb_up = false;
+    _kbd_armed = false;
+    _kbd_port = 0;
     _slot = 0;
     if (port_reset(port, &_speed) != 0) {
         put("xhci: port reset failed\n");
         goto fail;
     }
-    /* A ready device gets its own grace period: the global scan deadline
-     * must not cut off descriptor/HID setup halfway through. */
-    _usb_deadline = us_deadline(15000000);   /* 15 s from now */
+    /* The caller owns the overall deadline: the boot scan sets a global
+     * cap, hotplug sets a per-attempt cap before calling.  Do not extend
+     * it here -- an earlier revision pushed it out to +15 s on every
+     * connected port, which is why boot sat waiting on bad ports. */
     put("xhci: port ready for slot, speed="); put_dec(_speed);
     put(" portsc="); put_hex(rd32(_op_base + PORTSC(port)));
     put("\n");
@@ -1525,32 +1623,31 @@ static int enumerate_port(seL4_BootInfo *bi, uint8_t port)
     }
     put("xhci: slot="); put_dec(_slot); put("\n");
 
-    /* --- Device + input contexts --- */
-    _dev_ctx = dma_page(bi, &_dev_ctx_pa);
-    _in_ctx  = dma_page(bi, &_in_ctx_pa);
+    /* --- Device + input contexts (allocated once, reused on reconnect) --- */
+    if (_dev_ctx == NULL) _dev_ctx = dma_page(bi, &_dev_ctx_pa);
+    if (_in_ctx  == NULL) _in_ctx  = dma_page(bi, &_in_ctx_pa);
     if (_dev_ctx == NULL || _in_ctx == NULL) { put("xhci: ctx alloc failed\n"); goto fail; }
 
     /* DCBAA[slot] = device context */
     *(uint64_t *)(_dcbaa + _slot * 8) = (uint64_t)_dev_ctx_pa;
 
     /* EP0 ring */
-    seL4_Word ep0_pa;
-    void *ep0_mem = dma_page(bi, &ep0_pa);
-    if (ep0_mem == NULL) { put("xhci: ep0 ring failed\n"); goto fail; }
-    ring_init(&_ep0, ep0_mem, ep0_pa, 1);
+    if (_ep0_mem == NULL) _ep0_mem = dma_page(bi, &_ep0_pa);
+    if (_ep0_mem == NULL) { put("xhci: ep0 ring failed\n"); goto fail; }
+    ring_init(&_ep0, _ep0_mem, _ep0_pa, 1);
 
     _ep0_mps = ep0_mps_for(_speed);
 
     /* Address Device */
     in_ctx_clear();
     slot_ctx_set(_in_ctx, in_slot_off(), _speed, port, 1);
-    ep_ctx_set(_in_ctx, in_ep_off(1), 4 /*control*/, _ep0_mps, 0, (uint64_t)ep0_pa);
+    ep_ctx_set(_in_ctx, in_ep_off(1), 4 /*control*/, _ep0_mps, 0, (uint64_t)_ep0_pa);
     in_ctx_add(0);   /* slot */
     in_ctx_add(1);   /* EP0 */
 
     put("xhci: ictx="); put_hex(_in_ctx_pa);
     put(" dctx="); put_hex(_dev_ctx_pa);
-    put(" ep0="); put_hex(ep0_pa);
+    put(" ep0="); put_hex(_ep0_pa);
     put("\n");
     {
         uint32_t *c = (uint32_t *)_in_ctx;
@@ -1576,7 +1673,7 @@ static int enumerate_port(seL4_BootInfo *bi, uint8_t port)
     put("xhci: addressed\n");
 
     /* --- Buffers for control transfers --- */
-    _data_buf = dma_page(bi, &_data_pa);
+    if (_data_buf == NULL) _data_buf = dma_page(bi, &_data_pa);
     if (_data_buf == NULL) { put("xhci: buf alloc failed\n"); goto fail; }
 
     /* --- Device descriptor: first 8 bytes ---
@@ -1598,7 +1695,7 @@ static int enumerate_port(seL4_BootInfo *bi, uint8_t port)
         _ep0_mps = mps0;
         in_ctx_clear();
         slot_ctx_set(_in_ctx, in_slot_off(), _speed, port, 1);
-        ep_ctx_set(_in_ctx, in_ep_off(1), 4, _ep0_mps, 0, (uint64_t)ep0_pa);
+        ep_ctx_set(_in_ctx, in_ep_off(1), 4, _ep0_mps, 0, (uint64_t)_ep0_pa);
         in_ctx_add(0);
         in_ctx_add(1);
         cc = cmd_run((uint32_t)(_in_ctx_pa & 0xffffffffu),
@@ -1675,13 +1772,13 @@ static int enumerate_port(seL4_BootInfo *bi, uint8_t port)
 
     /* --- Interrupt IN endpoint --- */
     _kbd_mps = kbd_mps;
-    seL4_Word kbd_pa;
-    void *kbd_mem = dma_page(bi, &kbd_pa);
-    _kbd_buf = dma_page(bi, &_kbd_buf_pa);
-    if (kbd_mem == NULL || _kbd_buf == NULL) { put("xhci: kbd ring failed\n"); goto fail; }
+    if (_kbd_mem == NULL) _kbd_mem = dma_page(bi, &_kbd_pa);
+    if (_kbd_buf == NULL) _kbd_buf = dma_page(bi, &_kbd_buf_pa);
+    if (_kbd_mem == NULL || _kbd_buf == NULL) { put("xhci: kbd ring failed\n"); goto fail; }
+    memset(_kbd_buf, 0, 8);
 
     uint8_t dci = dci_of(kbd_ep_addr);
-    ring_init(&_kbd_ep, kbd_mem, kbd_pa, dci);
+    ring_init(&_kbd_ep, _kbd_mem, _kbd_pa, dci);
 
     /* Interval encoding differs by speed. */
     uint8_t interval = kbd_ivl;
@@ -1692,7 +1789,7 @@ static int enumerate_port(seL4_BootInfo *bi, uint8_t port)
     in_ctx_clear();
     slot_ctx_set(_in_ctx, in_slot_off(), _speed, port, dci);
     ep_ctx_set(_in_ctx, in_ep_off(dci), 7 /*interrupt IN*/, _kbd_mps, interval,
-               (uint64_t)kbd_pa);
+               (uint64_t)_kbd_pa);
     in_ctx_add(0);
     in_ctx_add(dci);
 
@@ -1701,12 +1798,20 @@ static int enumerate_port(seL4_BootInfo *bi, uint8_t port)
     if (cc != 1) { put("xhci: configure ep failed cc="); put_dec((uint32_t)cc); put("\n"); goto fail; }
 
     put("xhci: keyboard armed (dci="); put_dec(dci); put(")\n");
+    _kbd_port = port;
+    _kbd_head = _kbd_tail = 0;
+    memset(_prev_keys, 0, sizeof _prev_keys);
+    _prev_mod = 0;
     _usb_up = true;
     drain_events();
     kbd_arm();
+    _in_enum = false;
     return 0;
 
 fail:
+    _usb_up = false;
+    _kbd_armed = false;
+    _kbd_port = 0;
     /* Release the slot, otherwise a few failed ports exhaust all 64
      * slots and later Enable Slot commands fail with "no slots". */
     if (_slot != 0) {
@@ -1718,7 +1823,89 @@ fail:
         put(" cc="); put_dec((uint32_t)dcc); put("\n");
     }
     _slot = 0;
+    _in_enum = false;
     return -1;
+}
+
+/* ------------------------------------------------------------------ */
+/* Hotplug                                                             */
+/* ------------------------------------------------------------------ */
+
+/* Snapshot which root ports have something connected after the boot
+ * scan.  Connected devices that were not a keyboard get a delayed retry
+ * instead of being probed again immediately on the first console poll. */
+static void snapshot_ports(void)
+{
+    for (uint8_t p = 1; p <= _max_ports; p++) {
+        uint32_t st = rd32(_op_base + PORTSC(p));
+        bool ccs = (st & PORTSC_CCS) != 0;
+        _port_ccs[p] = ccs;
+        if (ccs && !(_usb_up && p == _kbd_port)) {
+            if (_port_fails[p] == 0) {
+                _port_fails[p] = 1;
+                _port_next_try[p] = us_deadline(1000000);
+            }
+        }
+    }
+}
+
+static void hotplug_scan(void)
+{
+    for (int phase = 0; phase < 2; phase++) {
+        for (uint8_t p = 1; p <= _max_ports; p++) {
+            if (!_port_ccs[p]) continue;
+            uint32_t st = rd32(_op_base + PORTSC(p));
+            if ((st & PORTSC_CCS) == 0) continue;
+            uint8_t spd = (uint8_t)PORTSC_SPEED(st);
+            if ((spd < 4) != (phase == 0)) continue;
+            if (_port_fails[p] >= HOTPLUG_MAX_FAILS) continue;
+            if (rdtsc() < _port_next_try[p]) continue;
+
+            put("xhci: hotplug probe port "); put_dec(p); put("\n");
+            _port_fails[p]++;
+            _usb_deadline = us_deadline(3000000);   /* 3 s per attempt */
+            int r = enumerate_port(_bi, p);
+            _usb_deadline = 0;
+            if (r == 0) {
+                _port_fails[p] = 0;
+                _port_next_try[p] = 0;
+                put("xhci: hotplug keyboard ready on port ");
+                put_dec(p); put("\n");
+                return;
+            }
+            _port_next_try[p] = us_deadline(1000000);
+        }
+    }
+}
+
+static void hotplug_poll(void)
+{
+    if (!_hc_ready || _in_enum) return;
+    _hotplug_due = false;
+
+    bool kbd_ok = false;
+    for (uint8_t p = 1; p <= _max_ports; p++) {
+        uint32_t st = rd32(_op_base + PORTSC(p));
+        if (st & PORTSC_CHG) port_ack_changes(p, st);
+        bool ccs = (st & PORTSC_CCS) != 0;
+        if (ccs != _port_ccs[p]) {
+            _port_ccs[p] = ccs;
+            _port_fails[p] = 0;
+            _port_next_try[p] = 0;
+            if (!ccs && _usb_up && p == _kbd_port) disconnect_kbd();
+        }
+        if (_usb_up && p == _kbd_port &&
+            (st & (PORTSC_CCS | PORTSC_PED)) == (PORTSC_CCS | PORTSC_PED))
+            kbd_ok = true;
+    }
+
+    if (_usb_up) {
+        /* A port reset or a device self-reset clears PED while CCS stays
+         * set; re-enumerate instead of polling a dead endpoint forever. */
+        if (!kbd_ok && _kbd_port != 0) disconnect_kbd();
+        return;
+    }
+    hotplug_scan();
 }
 
 static int init_controller(seL4_BootInfo *bi, const pci_dev_t *dev,
@@ -1863,16 +2050,28 @@ static int init_controller(seL4_BootInfo *bi, const pci_dev_t *dev,
     put(_evt_cc_in_d2 ? "0.95 (cc in d2, slot in d3)\n"
                       : "1.0 (cc and slot in d3)\n");
 
+    /* Bind MSI/MSI-X as soon as the controller works, not after a keyboard
+     * is found: with hotplug the keyboard may only be plugged in later,
+     * and the port-change interrupt has to wake the console then. */
+    if (msi_setup(dev, irq_ctrl, notif, irq_slot) != 0) {
+        put("xhci: continuing with event polling only\n");
+    }
+    _hc_ready = true;
+
     /* Try every root port, several times.  On Intel silicon a USB2 device
      * often shows up first on the SuperSpeed companion port: that port
      * reports CCS and speed=4, but after reset the SS link goes to
      * PLS=Disabled and the real USB2 port becomes connected a moment
      * later.  A single pass would miss it.  USB2/unknown-speed ports are
-     * probed before SuperSpeed ones in every pass. */
-    for (int pass = 0; pass < 4; pass++) {
+     * probed before SuperSpeed ones in every round.  Rounds are 100 ms
+     * apart instead of the old 500 ms, and each port is tried at most
+     * twice. */
+    uint8_t scan_tries[256];
+    memset(scan_tries, 0, sizeof scan_tries);
+    for (int round = 0; round < 3; round++) {
         if (rdtsc() >= _usb_deadline) {
-            put("xhci: init deadline reached, starting without USB\n");
-            return -1;
+            put("xhci: init deadline reached, starting without keyboard\n");
+            goto scan_done;
         }
 
         /* If the controller died mid-scan every remaining port read
@@ -1886,36 +2085,40 @@ static int init_controller(seL4_BootInfo *bi, const pci_dev_t *dev,
             put(" hch="); put_dec((hcst & USBSTS_HCH) ? 1 : 0);
             put(" hse="); put_dec((hcst & USBSTS_HSE) ? 1 : 0);
             put("), abandoning USB\n");
+            _hc_ready = false;
             return -1;
         }
 
-        if (pass != 0) udelay(500000);   /* give the companion port time */
+        if (round != 0) udelay(100000);   /* give the companion port time */
 
         for (int phase = 0; phase < 2; phase++) {
             for (uint8_t p = 1; p <= _max_ports; p++) {
                 if (rdtsc() >= _usb_deadline) {
-                    put("xhci: init deadline reached, starting without USB\n");
-                    return -1;
+                    put("xhci: init deadline reached, starting without keyboard\n");
+                    goto scan_done;
                 }
                 uint32_t st = rd32(_op_base + PORTSC(p));
                 uint8_t spd = (uint8_t)PORTSC_SPEED(st);
                 bool usb2 = spd < 4;
 
-                /* One full map on the first pass, then only live ports. */
-                if (pass == 0 && phase == 0) {
+                /* One full map on the first round, then only live ports. */
+                if (round == 0 && phase == 0) {
                     put("xhci: scan port "); put_dec(p);
                     put(" portsc="); put_hex(st);
                     put(" speed="); put_dec(spd); put("\n");
                 }
                 if ((st & PORTSC_CCS) == 0) continue;
                 if (usb2 != (phase == 0)) continue;
+                if (scan_tries[p] >= 2) continue;
+                scan_tries[p]++;
 
                 put("xhci: probing port "); put_dec(p);
-                put(" (pass "); put_dec((uint32_t)pass); put(")\n");
+                put(" (round "); put_dec((uint32_t)round); put(")\n");
                 if (enumerate_port(bi, p) == 0) {
-                    if (msi_setup(dev, irq_ctrl, notif, irq_slot) != 0) {
-                        put("xhci: continuing with event polling only\n");
-                    }
+                    _port_fails[p] = 0;
+                    _port_next_try[p] = 0;
+                    _port_ccs[p] = true;
+                    snapshot_ports();
                     return 0;
                 }
                 put("xhci: port "); put_dec(p);
@@ -1924,29 +2127,39 @@ static int init_controller(seL4_BootInfo *bi, const pci_dev_t *dev,
         }
     }
     put("xhci: no HID boot keyboard on any port\n");
-    return -1;
+scan_done:
+    snapshot_ports();
+    return 0;   /* controller is ready; hotplug keeps watching */
 }
 
 int ferrix_usb_init(seL4_BootInfo *bi, seL4_CPtr irq_ctrl, seL4_CPtr notif,
                     seL4_CPtr irq_slot)
 {
     xhci_read_tsc(bi);
+    _bi = bi;
     /* Build tag: lets the user verify a flashed ISO is the latest one. */
     put("xhci: built " __DATE__ " " __TIME__ "\n");
-    _usb_deadline = us_deadline(12000000);   /* never block userspace >12 s */
+    _usb_deadline = us_deadline(5000000);   /* never block userspace >5 s */
     if (!pci_init(bi)) { put("xhci: pci_init failed\n"); return -1; }
 
     pci_dev_t dev;
     for (int i = 0; pci_find_xhci_nth(i, &dev); i++) {
         put("xhci: trying controller "); put_dec((uint32_t)i + 1); put("\n");
         if (init_controller(bi, &dev, irq_ctrl, notif, irq_slot) == 0) {
-            put("xhci: ===== USB init OK, keyboard armed =====\n");
+            if (_usb_up)
+                put("xhci: ===== USB init OK, keyboard armed =====\n");
+            else
+                put("xhci: ===== USB init OK, waiting for keyboard (hotplug) =====\n");
+            _usb_deadline = 0;   /* runtime waits use local timeouts */
+            _next_hotplug = us_deadline(HOTPLUG_POLL_US);
             return 0;
         }
         put("xhci: controller failed, trying next\n");
         _usb_up = false;
         _kbd_armed = false;
+        _hc_ready = false;
     }
+    _usb_deadline = 0;
     /* One unmistakable line for photo/serial reports: the reader should not
      * have to scan the whole enumeration trace to learn the verdict. */
     put("xhci: ===== USB init FAILED, booting without keyboard =====\n");

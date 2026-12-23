@@ -739,7 +739,10 @@ int main(void)
      * a failure is not fatal because PS/2 and serial may still work. */
     seL4_CPtr usb_irq_slot = alloc_slot(bi);
     if (ferrix_usb_init(bi, irq_ctrl, serial_irq_notif, usb_irq_slot) == 0) {
-        ferrix_debug_puts("ferrix-init: USB keyboard ready\n");
+        if (ferrix_usb_ready())
+            ferrix_debug_puts("ferrix-init: USB keyboard ready\n");
+        else
+            ferrix_debug_puts("ferrix-init: xHCI ready, waiting for USB keyboard\n");
         if (ferrix_usb_irq_slot() != seL4_CapNull) {
             burmalda_set_usb_irq_slot(ferrix_usb_irq_slot());
         }
